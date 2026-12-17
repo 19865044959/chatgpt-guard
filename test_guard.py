@@ -9,6 +9,8 @@ from pathlib import Path
 
 import guard
 
+guard.LOG_PATH = Path(tempfile.gettempdir()) / 'chatgpt-guard-test.log'
+
 
 class TestConfigAndPipeParsing(unittest.TestCase):
     def test_load_config_defaults_when_key_missing(self):

@@ -303,3 +303,129 @@ class Guard:
         log(f'所有候选节点均失败（原因：{reason}）')
         self.cooldown_until = now + self.cfg['full_fail_cooldown']
         return False
+
+
+def monitor_loop(guard, stop_event):
+    cfg = guard.cfg
+    last_ok_log = 0.0
+    while not stop_event.wait(1.0):
+        if not guard.enabled:
+            continue
+        now = time.time()
+        if now - guard.last_probe >= cfg['probe_interval']:
+            guard.last_probe = now
+            try:
+                ok, elapsed, detail = guard.probe_fn(
+                    cfg['probe_url'], cfg['proxy'], cfg['probe_timeout'])
+            except Exception as e:
+                ok, elapsed, detail = False, 0.0, repr(e)
+            if not ok:
+                log(f'探测失败 {elapsed:.1f}s {detail}')
+            elif now - last_ok_log >= 60:
+                log(f'探测成功 {elapsed:.1f}s')
+                last_ok_log = now
+            guard.on_probe(ok, now)
+        if now - guard.last_codex_poll >= cfg['codex_log_poll']:
+            guard.last_codex_poll = now
+            try:
+                trig, reason = guard.watcher.poll(now)
+            except Exception:
+                trig, reason = False, ''
+            if trig:
+                guard.on_codex(reason, now)
+
+
+def run_tray(guard):
+    import pystray
+    from PIL import Image, ImageDraw
+
+    stop_event = threading.Event()
+    state = {'node': '…'}
+
+    def make_icon(enabled):
+        img = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        color = (34, 197, 94, 255) if enabled else (128, 128, 128, 255)
+        draw.ellipse((6, 6, 58, 58), fill=color)
+        return img
+
+    def refresh_node_text():
+        try:
+            n = guard.pipe.current_node()
+        except Exception:
+            n = None
+        state['node'] = n or '未知'
+        try:
+            icon.update_menu()
+        except Exception:
+            pass
+
+    def toggle(icon, item):
+        guard.set_enabled(not guard.enabled)
+        icon.icon = make_icon(guard.enabled)
+        icon.title = 'ChatGPT 节点守护' + ('' if guard.enabled else '（已暂停）')
+        icon.update_menu()
+
+    def manual_next(icon, item):
+        def job():
+            guard.cooldown_until = 0.0
+            guard.trigger('手动', time.time())
+            refresh_node_text()
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def open_log(icon, item):
+        try:
+            os.startfile(str(LOG_PATH))
+        except OSError:
+            pass
+
+    def quit_app(icon, item):
+        stop_event.set()
+        icon.stop()
+
+    menu = pystray.Menu(
+        pystray.MenuItem(lambda item: '暂停监控' if guard.enabled else '恢复监控', toggle),
+        pystray.MenuItem('立即切换到下一个节点', manual_next),
+        pystray.MenuItem(lambda item: f'当前节点：{state["node"]}', None, enabled=False),
+        pystray.MenuItem('打开日志', open_log),
+        pystray.MenuItem('退出', quit_app),
+    )
+    icon = pystray.Icon('chatgpt-guard', make_icon(guard.enabled), 'ChatGPT 节点守护', menu)
+
+    def setup(icon):
+        icon.visible = True
+        threading.Thread(target=monitor_loop, args=(guard, stop_event), daemon=True).start()
+        log('托盘已启动，监控中')
+        refresh_node_text()
+
+    icon.run(setup=setup)
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description='ChatGPT 节点守护')
+    parser.add_argument('--check', action='store_true', help='探测一次并打印当前节点')
+    parser.add_argument('--next', action='store_true', help='立即切换到下一个候选节点')
+    args = parser.parse_args()
+    cfg = load_config(CONFIG_PATH)
+    if args.check:
+        pipe = ClashPipe(cfg['group'])
+        print(f'当前节点：{pipe.current_node()}')
+        ok, elapsed, detail = probe(cfg['probe_url'], cfg['proxy'], cfg['probe_timeout'])
+        print(f'探测：{"成功" if ok else "失败"} {elapsed:.2f}s {detail}')
+        sys.exit(0 if ok else 1)
+    if args.next:
+        try:
+            ok, node = do_switch(ClashPipe(cfg['group']), cfg['nodes'], cfg)
+        except Exception as e:
+            print(f'切换失败：{e!r}')
+            sys.exit(1)
+        print(f'切换成功：{node}' if ok else '切换失败：所有候选节点均失败')
+        sys.exit(0 if ok else 1)
+    run_tray(Guard(cfg))
+
+
+if __name__ == '__main__':
+    main()
