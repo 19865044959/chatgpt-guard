@@ -223,3 +223,83 @@ class CodexLogWatcher:
         if triggered:
             self.retry_ts.clear()
         return triggered, reason
+
+
+def next_node(current, nodes):
+    if current in nodes:
+        return nodes[(nodes.index(current) + 1) % len(nodes)]
+    return nodes[0]
+
+
+def do_switch(pipe, nodes, cfg, probe_fn=None, sleep_fn=None):
+    probe_fn = probe_fn or probe
+    sleep_fn = sleep_fn or time.sleep
+    current = pipe.current_node()
+    start = (nodes.index(current) + 1) % len(nodes) if current in nodes else 0
+    for i in range(len(nodes)):
+        node = nodes[(start + i) % len(nodes)]
+        try:
+            if not pipe.set_node(node):
+                continue
+        except Exception:
+            continue
+        sleep_fn(cfg['switch_verify_delay'])
+        ok, _elapsed, _detail = probe_fn(cfg['probe_url'], cfg['proxy'],
+                                         cfg['probe_timeout'])
+        if ok:
+            return True, node
+    return False, None
+
+
+class Guard:
+    def __init__(self, cfg, pipe=None, probe_fn=None, sleep_fn=None):
+        self.cfg = cfg
+        self.pipe = pipe if pipe is not None else ClashPipe(cfg['group'])
+        self.probe_fn = probe_fn or probe
+        self.sleep_fn = sleep_fn or time.sleep
+        self.enabled = True
+        self.fail_count = 0
+        self.cooldown_until = 0.0
+        self.last_probe = 0.0
+        self.last_codex_poll = 0.0
+        self.watcher = CodexLogWatcher(cfg['codex_log_db'], cfg['stream_retry_window'],
+                                       cfg['stream_retry_threshold'])
+
+    def set_enabled(self, enabled):
+        self.enabled = enabled
+        if enabled:
+            self.fail_count = 0
+            self.last_probe = 0.0
+        log('监控开启' if enabled else '监控已暂停')
+
+    def on_probe(self, ok, now):
+        if ok:
+            self.fail_count = 0
+            return False
+        self.fail_count += 1
+        if self.fail_count >= self.cfg['fail_threshold']:
+            return self.trigger(f'probe failed x{self.fail_count}', now)
+        return False
+
+    def on_codex(self, reason, now):
+        return self.trigger('codex: ' + reason, now)
+
+    def trigger(self, reason, now):
+        if now < self.cooldown_until:
+            log(f'冷却中，跳过切换（{reason}）')
+            return False
+        try:
+            ok, node = do_switch(self.pipe, self.cfg['nodes'], self.cfg,
+                                 probe_fn=self.probe_fn, sleep_fn=self.sleep_fn)
+        except Exception as e:
+            log(f'切换异常（{reason}）：{e!r}')
+            self.cooldown_until = now + self.cfg['cooldown']
+            return False
+        if ok:
+            log(f'已切换到节点 {node}（原因：{reason}）')
+            self.fail_count = 0
+            self.cooldown_until = now + self.cfg['cooldown']
+            return True
+        log(f'所有候选节点均失败（原因：{reason}）')
+        self.cooldown_until = now + self.cfg['full_fail_cooldown']
+        return False
