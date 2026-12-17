@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -151,3 +152,20 @@ class ClashPipe:
         status, _ = self._request('PUT', '/proxies/' + urllib.parse.quote(self.group),
                                   {'name': node})
         return status == 204
+
+
+def probe(url, proxy_url=None, timeout=5.0):
+    t0 = time.monotonic()
+    try:
+        if proxy_url:
+            proxy = urllib.request.ProxyHandler({'http': proxy_url, 'https': proxy_url})
+        else:
+            proxy = urllib.request.ProxyHandler({})
+        opener = urllib.request.build_opener(proxy)
+        req = urllib.request.Request(url, headers={'User-Agent': 'chatgpt-guard/1.0'})
+        with opener.open(req, timeout=timeout) as r:
+            r.read(64)
+            ok = r.status == 200
+            return ok, time.monotonic() - t0, f'HTTP {r.status}'
+    except Exception as e:
+        return False, time.monotonic() - t0, repr(e)

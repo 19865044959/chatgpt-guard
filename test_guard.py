@@ -1,6 +1,8 @@
+import http.server
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -60,6 +62,30 @@ class TestClashPipeRetry(unittest.TestCase):
         self.assertEqual([c[0] for c in p.send_calls], ['p1', 'p2'])
         self.assertTrue(p.set_node('y'))
         self.assertEqual(p.send_calls[-1][0], 'p2')  # cached
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')
+    def log_message(self, *a): pass
+
+
+class TestProbe(unittest.TestCase):
+    def test_probe_ok_against_local_server(self):
+        srv = http.server.HTTPServer(('127.0.0.1', 0), _Handler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True); th.start()
+        try:
+            ok, elapsed, detail = guard.probe(f'http://127.0.0.1:{srv.server_port}/', None, 2)
+            self.assertTrue(ok)
+            self.assertGreaterEqual(elapsed, 0)
+            self.assertIn('200', detail)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_probe_fail_closed_port(self):
+        ok, elapsed, detail = guard.probe('http://127.0.0.1:1/', None, 1)
+        self.assertFalse(ok)
 
 
 if __name__ == '__main__':
