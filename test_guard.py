@@ -238,6 +238,35 @@ class TestRotationAndGuard(unittest.TestCase):
         state['fail'] = False
         self.assertTrue(g.trigger('probe', 1120.0))    # 冷却结束，下一次成功
 
+    def test_guard_calls_on_change_after_switch(self):
+        pipe = FakePipe(current='a')
+        cfg = dict(guard.DEFAULTS, nodes=['a', 'b'], fail_threshold=1)
+        changes = []
+        g = guard.Guard(cfg, pipe=pipe, probe_fn=lambda *a: (True, 0.1, ''),
+                        sleep_fn=lambda s: None, on_change=lambda: changes.append(1))
+        self.assertTrue(g.trigger('probe', 1000.0))
+        self.assertEqual(len(changes), 1)   # 自动切换后通知托盘刷新
+
+    def test_resume_does_not_replay_events_from_pause(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = os.path.join(td, 'logs.sqlite')
+            con = _make_log_db(db)
+            con.commit()
+            con.close()
+            cfg = dict(guard.DEFAULTS, nodes=['a', 'b'], codex_log_db=db)
+            g = guard.Guard(cfg, pipe=FakePipe(current='a'),
+                            probe_fn=lambda *a: (True, 0.1, ''), sleep_fn=lambda s: None)
+            g.watcher.poll(1000.0)   # 初始化 last_id
+            g.set_enabled(False)
+            con = sqlite3.connect(db)
+            con.execute("INSERT INTO logs (ts, level, target, feedback_log_body) "
+                        "VALUES (2, 'WARN', 'codex_core::client', 'request_timeout')")
+            con.commit()
+            con.close()
+            g.set_enabled(True)
+            trig, reason = g.watcher.poll(1001.0)
+            self.assertFalse(trig)   # 暂停期间的超时事件不应在恢复时触发切换
+
 
 if __name__ == '__main__':
     unittest.main()

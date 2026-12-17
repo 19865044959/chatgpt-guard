@@ -252,11 +252,12 @@ def do_switch(pipe, nodes, cfg, probe_fn=None, sleep_fn=None):
 
 
 class Guard:
-    def __init__(self, cfg, pipe=None, probe_fn=None, sleep_fn=None):
+    def __init__(self, cfg, pipe=None, probe_fn=None, sleep_fn=None, on_change=None):
         self.cfg = cfg
         self.pipe = pipe if pipe is not None else ClashPipe(cfg['group'])
         self.probe_fn = probe_fn or probe
         self.sleep_fn = sleep_fn or time.sleep
+        self.on_change = on_change
         self.enabled = True
         self.fail_count = 0
         self.cooldown_until = 0.0
@@ -270,6 +271,9 @@ class Guard:
         if enabled:
             self.fail_count = 0
             self.last_probe = 0.0
+            self.last_codex_poll = 0.0
+            self.watcher.last_id = None
+            self.watcher.retry_ts.clear()
         log('监控开启' if enabled else '监控已暂停')
 
     def on_probe(self, ok, now):
@@ -299,10 +303,19 @@ class Guard:
             log(f'已切换到节点 {node}（原因：{reason}）')
             self.fail_count = 0
             self.cooldown_until = now + self.cfg['cooldown']
+            self._notify_change()
             return True
         log(f'所有候选节点均失败（原因：{reason}）')
         self.cooldown_until = now + self.cfg['full_fail_cooldown']
+        self._notify_change()
         return False
+
+    def _notify_change(self):
+        if self.on_change:
+            try:
+                self.on_change()
+            except Exception:
+                pass
 
 
 def monitor_loop(guard, stop_event):
@@ -359,6 +372,8 @@ def run_tray(guard):
             icon.update_menu()
         except Exception:
             pass
+
+    guard.on_change = refresh_node_text
 
     def toggle(icon, item):
         guard.set_enabled(not guard.enabled)
