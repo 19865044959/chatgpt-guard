@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""ChatGPT 节点守护：监控 ChatGPT 连通性，超时自动切换 Clash Party 节点。"""
+import json
+import os
+import sys
+import threading
+import time
+import urllib.parse
+from datetime import datetime
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / 'config.json'
+LOG_PATH = BASE_DIR / 'guard.log'
+PIPE_ROOT = '\\\\.\\pipe'
+
+DEFAULTS = {
+    "proxy": "http://127.0.0.1:7899",
+    "probe_url": "https://chatgpt.com/cdn-cgi/trace",
+    "probe_timeout": 5,
+    "probe_interval": 10,
+    "fail_threshold": 2,
+    "codex_log_db": "C:/Users/zhanghuanyu/.codex/logs_2.sqlite",
+    "codex_log_poll": 5,
+    "stream_retry_window": 60,
+    "stream_retry_threshold": 3,
+    "cooldown": 60,
+    "full_fail_cooldown": 120,
+    "switch_verify_delay": 2,
+    "group": "主代理",
+    "nodes": ["中转线路2-日本01", "美国aw4", "中转线路2-韩国01", "日本aw4", "美国aw3",
+              "新加坡aw3", "中转线路2-新加坡01", "中转线路2-新加坡02", "中转线路2-法国01"],
+}
+
+_log_lock = threading.Lock()
+
+
+def load_config(path=None):
+    path = Path(path) if path is not None else CONFIG_PATH
+    loaded = json.loads(path.read_text(encoding='utf-8'))
+    return {**DEFAULTS, **loaded}
+
+
+def log(msg):
+    line = datetime.now().strftime('%Y-%m-%d %H:%M:%S') + ' ' + msg
+    with _log_lock:
+        try:
+            if LOG_PATH.exists() and LOG_PATH.stat().st_size > 5 * 1024 * 1024:
+                LOG_PATH.write_text('', encoding='utf-8')
+            with open(LOG_PATH, 'a', encoding='utf-8') as f:
+                f.write(line + '\n')
+        except OSError:
+            pass
+        if sys.stdout:
+            try:
+                print(line)
+            except Exception:
+                pass
+
+
+def decode_chunked(data):
+    out = bytearray()
+    while data:
+        line, sep, rest = data.partition(b'\r\n')
+        if not sep:
+            break
+        try:
+            size = int(line.split(b';')[0], 16)
+        except ValueError:
+            break
+        if size == 0:
+            break
+        out += rest[:size]
+        data = rest[size + 2:]
+    return bytes(out)
+
+
+def parse_response(raw):
+    head, sep, body = raw.partition(b'\r\n\r\n')
+    if not sep:
+        raise ValueError('malformed HTTP response')
+    status_line = head.split(b'\r\n', 1)[0].decode('latin1')
+    parts = status_line.split()
+    if len(parts) < 2:
+        raise ValueError('malformed status line')
+    status = int(parts[1])
+    if b'transfer-encoding: chunked' in head.lower():
+        body = decode_chunked(body)
+    return status, body
+
+
+class ClashPipe:
+    def __init__(self, group='主代理'):
+        self.group = group
+        self._pipe = None
+
+    def _find(self):
+        try:
+            for name in os.listdir(PIPE_ROOT):
+                if 'MihomoParty' in name and 'mihomo-admin-' in name:
+                    return PIPE_ROOT + '\\' + name
+        except OSError:
+            return None
+        return None
+
+    def _send(self, pipe, method, path, body):
+        data = json.dumps(body, ensure_ascii=False).encode('utf-8') if body is not None else b''
+        head = (f'{method} {path} HTTP/1.1\r\nHost: localhost\r\n'
+                f'Content-Type: application/json\r\nContent-Length: {len(data)}\r\n'
+                f'Connection: close\r\n\r\n').encode('utf-8')
+        with open(pipe, 'r+b', buffering=0) as f:
+            f.write(head + data)
+            chunks = []
+            while True:
+                c = f.read(4096)
+                if not c:
+                    break
+                chunks.append(c)
+        return b''.join(chunks)
+
+    def _request(self, method, path, body=None):
+        last_err = None
+        for attempt in range(2):
+            pipe = self._pipe or self._find()
+            if not pipe:
+                raise ConnectionError('Clash Party pipe not found')
+            try:
+                raw = self._send(pipe, method, path, body)
+                self._pipe = pipe
+                return parse_response(raw)
+            except OSError as e:
+                last_err = e
+                self._pipe = None
+                if attempt == 1:
+                    raise
+        raise last_err
+
+    def current_node(self):
+        try:
+            status, body = self._request('GET', '/proxies/' + urllib.parse.quote(self.group))
+        except (OSError, ConnectionError, ValueError):
+            return None
+        if status != 200:
+            return None
+        try:
+            return json.loads(body).get('now')
+        except (ValueError, AttributeError):
+            return None
+
+    def set_node(self, node):
+        status, _ = self._request('PUT', '/proxies/' + urllib.parse.quote(self.group),
+                                  {'name': node})
+        return status == 204

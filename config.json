@@ -1,0 +1,26 @@
+{
+  "proxy": "http://127.0.0.1:7899",
+  "probe_url": "https://chatgpt.com/cdn-cgi/trace",
+  "probe_timeout": 5,
+  "probe_interval": 10,
+  "fail_threshold": 2,
+  "codex_log_db": "C:/Users/zhanghuanyu/.codex/logs_2.sqlite",
+  "codex_log_poll": 5,
+  "stream_retry_window": 60,
+  "stream_retry_threshold": 3,
+  "cooldown": 60,
+  "full_fail_cooldown": 120,
+  "switch_verify_delay": 2,
+  "group": "主代理",
+  "nodes": [
+    "中转线路2-日本01",
+    "美国aw4",
+    "中转线路2-韩国01",
+    "日本aw4",
+    "美国aw3",
+    "新加坡aw3",
+    "中转线路2-新加坡01",
+    "中转线路2-新加坡02",
+    "中转线路2-法国01"
+  ]
+}
