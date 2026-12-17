@@ -1,6 +1,7 @@
 import http.server
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -86,6 +87,62 @@ class TestProbe(unittest.TestCase):
     def test_probe_fail_closed_port(self):
         ok, elapsed, detail = guard.probe('http://127.0.0.1:1/', None, 1)
         self.assertFalse(ok)
+
+
+def _make_log_db(path):
+    con = sqlite3.connect(path)
+    con.execute('CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, level TEXT, target TEXT, feedback_log_body TEXT)')
+    con.commit()
+    return con
+
+
+class TestCodexLogWatcher(unittest.TestCase):
+    def test_missing_db_returns_no_trigger(self):
+        w = guard.CodexLogWatcher('/nonexistent/x.sqlite')
+        self.assertEqual(w.poll(1000.0), (False, ''))
+
+    def test_request_timeout_row_triggers(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = os.path.join(td, 'logs.sqlite')
+            con = _make_log_db(db)
+            con.execute("INSERT INTO logs (ts, level, target, feedback_log_body) VALUES (1,'WARN','old','old')")
+            con.commit()
+            w = guard.CodexLogWatcher(db)
+            self.assertEqual(w.poll(1000.0), (False, ''))  # 初始化 last_id
+            con.execute("INSERT INTO logs (ts, level, target, feedback_log_body) VALUES (2,'WARN','codex_core::client','falling back to HTTP reason=\"request_timeout\"')")
+            con.commit(); con.close()
+            trig, reason = w.poll(1001.0)
+            self.assertTrue(trig)
+            self.assertIn('timeout', reason)
+
+    def test_stream_retries_trigger_at_threshold(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = os.path.join(td, 'logs.sqlite')
+            con = _make_log_db(db)
+            con.commit()
+            w = guard.CodexLogWatcher(db, window=60.0, threshold=3)
+            w.poll(1000.0)
+            ins = "INSERT INTO logs (ts, level, target, feedback_log_body) VALUES (?, 'WARN', 'codex_core::responses_retry', 'retrying response stream retries=1')"
+            con.execute(ins, (2,)); con.commit()
+            con.execute(ins, (3,)); con.commit(); con.close()
+            self.assertEqual(w.poll(1001.0), (False, ''))   # 2 次不触发
+            con = sqlite3.connect(db); con.execute(ins, (4,)); con.commit(); con.close()
+            trig, reason = w.poll(1002.0)
+            self.assertTrue(trig)
+
+    def test_old_retries_expire_outside_window(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = os.path.join(td, 'logs.sqlite')
+            con = _make_log_db(db); con.commit()
+            w = guard.CodexLogWatcher(db, window=60.0, threshold=3)
+            w.poll(1000.0)
+            ins = "INSERT INTO logs (ts, level, target, feedback_log_body) VALUES (?, 'WARN', 'codex_core::responses_retry', 'retrying response stream')"
+            for ts in (2, 3):
+                con.execute(ins, (ts,)); con.commit()
+            con.close()
+            self.assertEqual(w.poll(1001.0), (False, ''))
+            con = sqlite3.connect(db); con.execute(ins, (4,)); con.commit(); con.close()
+            self.assertEqual(w.poll(1100.0), (False, ''))
 
 
 if __name__ == '__main__':

@@ -2,11 +2,13 @@
 """ChatGPT 节点守护：监控 ChatGPT 连通性，超时自动切换 Clash Party 节点。"""
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -169,3 +171,55 @@ def probe(url, proxy_url=None, timeout=5.0):
             return ok, time.monotonic() - t0, f'HTTP {r.status}'
     except Exception as e:
         return False, time.monotonic() - t0, repr(e)
+
+
+class CodexLogWatcher:
+    def __init__(self, db_path, window=60.0, threshold=3):
+        self.db_path = str(db_path)
+        self.window = window
+        self.threshold = threshold
+        self.last_id = None
+        self.retry_ts = deque()
+
+    def poll(self, now=None):
+        now = time.time() if now is None else now
+        uri = 'file:' + Path(self.db_path).as_posix() + '?mode=ro'
+        try:
+            con = sqlite3.connect(uri, uri=True, timeout=1)
+        except (sqlite3.Error, OSError):
+            return False, ''
+        try:
+            if self.last_id is None:
+                row = con.execute('select coalesce(max(id), 0) from logs').fetchone()
+                self.last_id = row[0]
+                return False, ''
+            rows = con.execute(
+                'select id, ts, level, target, feedback_log_body from logs '
+                'where id > ? order by id limit 500', (self.last_id,)).fetchall()
+        except (sqlite3.Error, OSError):
+            return False, ''
+        finally:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+        triggered = False
+        reason = ''
+        for row_id, _ts, _level, target, body in rows:
+            self.last_id = row_id
+            body = body or ''
+            if target == 'codex_core::client' and 'request_timeout' in body:
+                triggered = True
+                reason = 'codex request_timeout'
+            elif (target == 'codex_core::responses_retry'
+                  and 'retrying response stream' in body):
+                self.retry_ts.append(now)
+        while self.retry_ts and now - self.retry_ts[0] > self.window:
+            self.retry_ts.popleft()
+        if len(self.retry_ts) >= self.threshold:
+            triggered = True
+            if not reason:
+                reason = 'codex stream retries'
+        if triggered:
+            self.retry_ts.clear()
+        return triggered, reason
