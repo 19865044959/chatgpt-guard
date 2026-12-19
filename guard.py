@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """ChatGPT 节点守护：监控 ChatGPT 连通性，超时自动切换 Clash Party 节点。"""
+import concurrent.futures
 import json
 import os
 import sqlite3
+import statistics
 import sys
 import threading
 import time
@@ -31,9 +33,20 @@ DEFAULTS = {
     "full_fail_cooldown": 120,
     "switch_verify_delay": 2,
     "group": "主代理",
-    "nodes": ["中转线路2-日本01", "美国aw4", "中转线路2-韩国01", "日本aw4", "美国aw3",
-              "新加坡aw3", "中转线路2-新加坡01", "中转线路2-新加坡02", "中转线路2-法国01"],
+    "scan_interval": 60,
+    "scan_timeout_ms": 3000,
+    "scan_concurrency": 4,
+    "history_size": 3,
+    "high_latency_ms": 400,
+    "switch_improve_ratio": 0.6,
+    "switch_min_gain_ms": 50,
+    "exclude_keywords": ["香港"],
+    "exclude_nodes": ["美国专属", "中转线路2-美国"],
+    "close_old_connections": True,
 }
+
+NON_NODE_TYPES = {'Selector', 'URLTest', 'Fallback', 'Smart', 'LoadBalance',
+                  'Direct', 'Reject', 'Pass', 'Compatible'}
 
 _log_lock = threading.Lock()
 
@@ -42,6 +55,81 @@ def load_config(path=None):
     path = Path(path) if path is not None else CONFIG_PATH
     loaded = json.loads(path.read_text(encoding='utf-8'))
     return {**DEFAULTS, **loaded}
+
+
+def candidate_nodes(members, proxies, cfg):
+    excluded = set(cfg.get('exclude_nodes') or [])
+    keywords = cfg.get('exclude_keywords') or []
+    out = []
+    for name in members:
+        meta = proxies.get(name)
+        if not meta or meta.get('type') in NON_NODE_TYPES:
+            continue
+        if name in excluded or any(k in name for k in keywords):
+            continue
+        out.append(name)
+    return out
+
+
+def filter_connection_ids(connections, node):
+    return [c['id'] for c in connections
+            if c.get('id') and node in (c.get('chains') or [])]
+
+
+class NodeMonitor:
+    def __init__(self, history_size=3):
+        self.history_size = history_size
+        self.samples = {}
+
+    def record(self, node, delay_ms):
+        dq = self.samples.get(node)
+        if dq is None:
+            dq = self.samples[node] = deque(maxlen=self.history_size)
+        dq.append(delay_ms)
+
+    def _alive(self, node):
+        s = list(self.samples.get(node, ()))
+        if not s or s[-1] is None:
+            return False
+        ok = sum(1 for x in s if x is not None)
+        return ok >= max(1, (len(s) + 1) // 2)
+
+    def healthy(self, node):
+        return self._alive(node)
+
+    def score(self, node):
+        if not self._alive(node):
+            return None
+        vals = [x for x in self.samples[node] if x is not None]
+        return int(statistics.median(vals))
+
+    def ranking(self):
+        out = []
+        for node in self.samples:
+            sc = self.score(node)
+            if sc is not None:
+                out.append((node, sc))
+        out.sort(key=lambda item: (item[1], item[0]))
+        return out
+
+    def best(self, exclude=()):
+        for node, sc in self.ranking():
+            if node not in exclude:
+                return node, sc
+        return None
+
+
+def scan_nodes(pipe, nodes, url, timeout_ms, concurrency=4):
+    def run(node):
+        try:
+            return node, pipe.delay_test(node, url, timeout_ms)
+        except Exception:
+            return node, None
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
+        for node, delay in ex.map(run, nodes):
+            results[node] = delay
+    return results
 
 
 def log(msg):
@@ -154,6 +242,68 @@ class ClashPipe:
         status, _ = self._request('PUT', '/proxies/' + urllib.parse.quote(self.group),
                                   {'name': node})
         return status == 204
+
+    def group_members(self):
+        try:
+            status, body = self._request('GET', '/proxies/' + urllib.parse.quote(self.group))
+        except (OSError, ConnectionError, ValueError):
+            return []
+        if status != 200:
+            return []
+        try:
+            return list(json.loads(body).get('all') or [])
+        except (ValueError, AttributeError, TypeError):
+            return []
+
+    def all_proxies(self):
+        try:
+            status, body = self._request('GET', '/proxies')
+        except (OSError, ConnectionError, ValueError):
+            return {}
+        if status != 200:
+            return {}
+        try:
+            return json.loads(body).get('proxies') or {}
+        except (ValueError, AttributeError, TypeError):
+            return {}
+
+    def delay_test(self, node, url, timeout_ms):
+        q = (f'/proxies/{urllib.parse.quote(node)}/delay'
+             f'?url={urllib.parse.quote(url)}&timeout={int(timeout_ms)}')
+        try:
+            status, body = self._request('GET', q)
+        except Exception:
+            return None
+        if status != 200:
+            return None
+        try:
+            return int(json.loads(body)['delay'])
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def connections(self):
+        try:
+            status, body = self._request('GET', '/connections')
+        except (OSError, ConnectionError, ValueError):
+            return []
+        if status != 200:
+            return []
+        try:
+            return list(json.loads(body).get('connections') or [])
+        except (ValueError, AttributeError, TypeError):
+            return []
+
+    def close_connections_for_node(self, node):
+        closed = 0
+        for cid in filter_connection_ids(self.connections(), node):
+            try:
+                status, _ = self._request(
+                    'DELETE', '/connections/' + urllib.parse.quote(cid, safe=''))
+                if status in (200, 204):
+                    closed += 1
+            except Exception:
+                continue
+        return closed
 
 
 def probe(url, proxy_url=None, timeout=5.0):

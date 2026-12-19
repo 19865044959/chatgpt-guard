@@ -21,7 +21,7 @@ class TestConfigAndPipeParsing(unittest.TestCase):
             self.assertEqual(cfg['probe_interval'], 30)
             self.assertEqual(cfg['fail_threshold'], guard.DEFAULTS['fail_threshold'])
             self.assertEqual(cfg['group'], '主代理')
-            self.assertIn('中转线路2-日本01', cfg['nodes'])
+            self.assertEqual(cfg['scan_interval'], guard.DEFAULTS['scan_interval'])
 
     def test_decode_chunked_basic(self):
         raw = b'5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n'
@@ -56,6 +56,53 @@ class FakePipeForRetry(guard.ClashPipe):
         if pipe == 'p1':
             raise OSError('pipe gone')
         return b'HTTP/1.1 204 No Content\r\n\r\n'
+
+
+class TestVpnGuardPrimitives(unittest.TestCase):
+    def test_candidate_nodes_filters_groups_hk_and_403(self):
+        members = ['自动选择(Smart Group)', '香港01', '美国专属', '中转线路2-美国',
+                   '新加坡aw4', '中转线路2-日本01']
+        proxies = {
+            '自动选择(Smart Group)': {'type': 'Smart'},
+            '香港01': {'type': 'vless'}, '美国专属': {'type': 'vless'},
+            '中转线路2-美国': {'type': 'vless'},
+            '新加坡aw4': {'type': 'anytls'}, '中转线路2-日本01': {'type': 'vless'},
+        }
+        cfg = dict(guard.DEFAULTS, exclude_keywords=['香港'],
+                   exclude_nodes=['美国专属', '中转线路2-美国'])
+        self.assertEqual(guard.candidate_nodes(members, proxies, cfg),
+                         ['新加坡aw4', '中转线路2-日本01'])
+
+    def test_node_monitor_health_and_median_score(self):
+        m = guard.NodeMonitor(3)
+        m.record('a', 100)
+        self.assertTrue(m.healthy('a'))
+        self.assertEqual(m.score('a'), 100)
+        m.record('a', None)
+        self.assertFalse(m.healthy('a'))
+        self.assertIsNone(m.score('a'))
+        m.record('a', 120)
+        self.assertTrue(m.healthy('a'))
+        self.assertEqual(m.score('a'), 110)
+        m.record('b', None); m.record('b', None); m.record('b', 50)
+        self.assertFalse(m.healthy('b'))          # 3 样本仅 1 成功
+        m.record('b', 60)
+        self.assertTrue(m.healthy('b'))
+        self.assertEqual(m.score('b'), 55)
+        self.assertEqual(m.ranking(), [('b', 55), ('a', 110)])
+        self.assertEqual(m.best(exclude=('b',)), ('a', 110))
+
+    def test_scan_nodes_collects_delays_and_failures(self):
+        class P:
+            def delay_test(self, node, url, timeout_ms):
+                return 100 if node == 'a' else None
+        self.assertEqual(guard.scan_nodes(P(), ['a', 'b'], 'u', 1000, 2),
+                         {'a': 100, 'b': None})
+
+    def test_filter_connection_ids_matches_chains(self):
+        conns = [{'id': 'c1', 'chains': ['A', '主代理']},
+                 {'id': 'c2', 'chains': ['B', '主代理']}]
+        self.assertEqual(guard.filter_connection_ids(conns, 'A'), ['c1'])
 
 
 class TestClashPipeRetry(unittest.TestCase):

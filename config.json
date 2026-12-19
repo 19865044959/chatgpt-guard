@@ -12,15 +12,14 @@
   "full_fail_cooldown": 120,
   "switch_verify_delay": 2,
   "group": "主代理",
-  "nodes": [
-    "中转线路2-日本01",
-    "美国aw4",
-    "中转线路2-韩国01",
-    "日本aw4",
-    "美国aw3",
-    "新加坡aw3",
-    "中转线路2-新加坡01",
-    "中转线路2-新加坡02",
-    "中转线路2-法国01"
-  ]
+  "scan_interval": 60,
+  "scan_timeout_ms": 3000,
+  "scan_concurrency": 4,
+  "history_size": 3,
+  "high_latency_ms": 400,
+  "switch_improve_ratio": 0.6,
+  "switch_min_gain_ms": 50,
+  "exclude_keywords": ["香港"],
+  "exclude_nodes": ["美国专属", "中转线路2-美国"],
+  "close_old_connections": true
 }
