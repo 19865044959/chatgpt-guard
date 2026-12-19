@@ -132,6 +132,15 @@ def scan_nodes(pipe, nodes, url, timeout_ms, concurrency=4):
     return results
 
 
+def scan_candidates(pipe, cfg):
+    cands = candidate_nodes(pipe.group_members(), pipe.all_proxies(), cfg)
+    if not cands:
+        return [], {}
+    results = scan_nodes(pipe, cands, cfg['probe_url'], cfg['scan_timeout_ms'],
+                         cfg['scan_concurrency'])
+    return cands, results
+
+
 def log(msg):
     line = datetime.now().strftime('%Y-%m-%d %H:%M:%S') + ' ' + msg
     with _log_lock:
@@ -435,6 +444,19 @@ class Guard:
     def on_codex(self, reason, now):
         return self.trigger('codex: ' + reason, now, reactive=True)
 
+    def manual_switch(self, now):
+        try:
+            cands, results = scan_candidates(self.pipe, self.cfg)
+        except Exception as e:
+            log(f'手动测速异常：{e!r}')
+            cands, results = [], {}
+        if cands:
+            self.candidates = list(cands)
+            for node, delay in results.items():
+                self.monitor.record(node, delay)
+        self.cooldown_until = 0.0
+        return self.trigger('手动', now, reactive=False)
+
     def on_scan(self, results, now):
         for node, delay in results.items():
             self.monitor.record(node, delay)
@@ -507,13 +529,35 @@ class Guard:
                 pass
 
 
+def scan_worker(guard):
+    try:
+        cands, results = scan_candidates(guard.pipe, guard.cfg)
+        guard.pending_scan = (cands, results)
+    except Exception as e:
+        log(f'测速异常：{e!r}')
+        guard.pending_scan = ([], {})
+
+
 def monitor_loop(guard, stop_event):
     cfg = guard.cfg
     last_ok_log = 0.0
+    last_scan = 0.0
+    scan_in_flight = False
     while not stop_event.wait(1.0):
         if not guard.enabled:
             continue
         now = time.time()
+        if guard.pending_scan is not None:
+            cands, results = guard.pending_scan
+            guard.pending_scan = None
+            scan_in_flight = False
+            if cands:
+                guard.candidates = list(cands)
+                guard.on_scan(results, now)
+        if now - last_scan >= cfg['scan_interval'] and not scan_in_flight:
+            last_scan = now
+            scan_in_flight = True
+            threading.Thread(target=scan_worker, args=(guard,), daemon=True).start()
         if now - guard.last_probe >= cfg['probe_interval']:
             guard.last_probe = now
             try:
@@ -572,8 +616,7 @@ def run_tray(guard):
 
     def manual_next(icon, item):
         def job():
-            guard.cooldown_until = 0.0
-            guard.trigger('手动', time.time())
+            guard.manual_switch(time.time())
             refresh_node_text()
 
         threading.Thread(target=job, daemon=True).start()
@@ -590,7 +633,7 @@ def run_tray(guard):
 
     menu = pystray.Menu(
         pystray.MenuItem(lambda item: '暂停监控' if guard.enabled else '恢复监控', toggle),
-        pystray.MenuItem('立即切换到下一个节点', manual_next),
+        pystray.MenuItem('立即切换到最快节点', manual_next),
         pystray.MenuItem(lambda item: f'当前节点：{state["node"]}', None, enabled=False),
         pystray.MenuItem('打开日志', open_log),
         pystray.MenuItem('退出', quit_app),
@@ -611,7 +654,8 @@ def main():
 
     parser = argparse.ArgumentParser(description='ChatGPT 节点守护')
     parser.add_argument('--check', action='store_true', help='探测一次并打印当前节点')
-    parser.add_argument('--next', action='store_true', help='立即切换到下一个候选节点')
+    parser.add_argument('--scan', action='store_true', help='测速并打印候选节点延迟排名')
+    parser.add_argument('--next', action='store_true', help='立即测速并切换到最快节点')
     args = parser.parse_args()
     cfg = load_config(CONFIG_PATH)
     if args.check:
@@ -620,13 +664,28 @@ def main():
         ok, elapsed, detail = probe(cfg['probe_url'], cfg['proxy'], cfg['probe_timeout'])
         print(f'探测：{"成功" if ok else "失败"} {elapsed:.2f}s {detail}')
         sys.exit(0 if ok else 1)
+    if args.scan:
+        pipe = ClashPipe(cfg['group'])
+        cands, results = scan_candidates(pipe, cfg)
+        if not cands:
+            print('没有可用候选节点')
+            sys.exit(1)
+        rows = sorted(results.items(),
+                      key=lambda kv: (kv[1] is None, kv[1] if kv[1] is not None else 0))
+        for node, delay in rows:
+            print(f'{node}\t{delay}ms' if delay is not None else f'{node}\t失败')
+        sys.exit(0)
     if args.next:
+        g = Guard(cfg)
         try:
-            ok, node = do_switch(ClashPipe(cfg['group']), cfg['nodes'], cfg)
+            ok = g.manual_switch(time.time())
         except Exception as e:
             print(f'切换失败：{e!r}')
             sys.exit(1)
-        print(f'切换成功：{node}' if ok else '切换失败：所有候选节点均失败')
+        if ok:
+            print(f'切换成功：{g.pipe.current_node()}')
+        else:
+            print('切换失败：所有候选节点均失败')
         sys.exit(0 if ok else 1)
     run_tray(Guard(cfg))
 

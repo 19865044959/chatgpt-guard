@@ -4,6 +4,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -192,6 +193,52 @@ class TestCodexLogWatcher(unittest.TestCase):
             self.assertEqual(w.poll(1001.0), (False, ''))
             con = sqlite3.connect(db); con.execute(ins, (4,)); con.commit(); con.close()
             self.assertEqual(w.poll(1100.0), (False, ''))
+
+
+class ScanFakePipe:
+    def __init__(self, current='a', members=('a', 'b'), delays=None):
+        self.current = current
+        self.set_calls = []
+        self.closed_nodes = []
+        self.members = list(members)
+        self.delays = delays or {}
+
+    def current_node(self):
+        return self.current
+
+    def set_node(self, node):
+        self.set_calls.append(node)
+        self.current = node
+        return True
+
+    def close_connections_for_node(self, node):
+        self.closed_nodes.append(node)
+        return 1
+
+    def group_members(self):
+        return list(self.members)
+
+    def all_proxies(self):
+        return {n: {'type': 'vless'} for n in self.members}
+
+    def delay_test(self, node, url, timeout_ms):
+        return self.delays.get(node)
+
+
+class TestScanAndManual(unittest.TestCase):
+    def test_manual_switch_scans_and_picks_fastest(self):
+        pipe = ScanFakePipe('a', ['a', 'b'], {'a': 150, 'b': 60})
+        g = guard.Guard(dict(guard.DEFAULTS), pipe=pipe,
+                        probe_fn=lambda *a: (True, 0.1, ''),
+                        sleep_fn=lambda s: None)
+        self.assertTrue(g.manual_switch(time.time()))
+        self.assertEqual(pipe.current, 'b')
+        self.assertEqual(pipe.set_calls, ['b'])
+        self.assertEqual(pipe.closed_nodes, [])
+
+    def test_scan_candidates_empty_when_group_missing(self):
+        pipe = ScanFakePipe('a', [], {})
+        self.assertEqual(guard.scan_candidates(pipe, dict(guard.DEFAULTS)), ([], {}))
 
 
 class FakePipe:
