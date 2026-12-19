@@ -73,3 +73,26 @@ Codex 桌面端用 ChatGPT 模型时，流式请求容易在某条代理线路�
   托盘启动确认日志/菜单可用
 
 日志（guard.log）：启动、暂停/恢复、探测失败、切换原因与结果、错误堆栈摘要。
+
+## 2026-12-19 升级：全网守护（v2）
+
+完整设计见 `docs/superpowers/specs/2026-12-19-vpn-guard-design.md`，实施记录见 `docs/superpowers/plans/2026-12-19-vpn-guard.md`。
+
+- 候选池：动态读取 Clash「主代理」组全部非香港节点，排除 `美国专属`、`中转线路2-美国`（当前 45 个）；配置项 `exclude_keywords`、`exclude_nodes`。
+- 节点评分：Clash API `/proxies/{node}/delay?url=<probe_url>&timeout=<scan_timeout_ms>` 不切节点测速；每节点保留最近 `history_size`=3 次样本；健康 = 最近一次成功且成功数 ≥ 一半；分数 = 最近 3 次成功延迟中位数。
+- 切换触发：
+
+| 触发 | 条件 | 断旧连接 |
+|---|---|---|
+| 本地探测失败 | 连续 `fail_threshold`=2 次 | 是 |
+| 当前节点不健康 | 扫描后当前节点不健康 | 是 |
+| 延迟过高 | 当前 > `high_latency_ms`=400ms 且最优 < min(400ms, 当前) | 是 |
+| 更快节点（主动） | 最优 ≤ 当前×`switch_improve_ratio`(0.6) 且快 ≥ `switch_min_gain_ms`(50ms) | 否 |
+| Codex 超时 | `request_timeout` 或 60s 内 ≥3 次 stream retry | 是 |
+| 手动 | 托盘「立即切换到最快节点」/ `--next` | 否 |
+
+- 切换流程：候选按分数升序（排除当前）→ PUT 切节点 → 等 2s → probe 验证，失败试下一名；冷却 `cooldown`=60s，全失败 `full_fail_cooldown`=120s。
+- 当前节点不在候选池（手动选了「自动选择」/香港/403 节点）时只响应异常触发，不主动测速切换。
+- 后台节奏：主循环 1s、本地探测 10s、Codex 轮询 5s、全量测速 `scan_interval`=60s（启动即跑一次，后台线程、并发 4、单节点超时 3s）。
+- 新增配置键：`scan_interval`、`scan_timeout_ms`、`scan_concurrency`、`history_size`、`high_latency_ms`、`switch_improve_ratio`、`switch_min_gain_ms`、`exclude_keywords`、`exclude_nodes`、`close_old_connections`；移除静态 `nodes`。
+- CLI：`--scan`（打印延迟排名）、`--next`（测速并切到最快）、`--check` 不变。
