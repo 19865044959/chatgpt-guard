@@ -87,6 +87,12 @@ class NodeMonitor:
             dq = self.samples[node] = deque(maxlen=self.history_size)
         dq.append(delay_ms)
 
+    def retain(self, nodes):
+        keep = set(nodes)
+        for node in list(self.samples):
+            if node not in keep:
+                del self.samples[node]
+
     def _alive(self, node):
         s = list(self.samples.get(node, ()))
         if not s or s[-1] is None:
@@ -419,6 +425,7 @@ class Guard:
         self.monitor = NodeMonitor(cfg.get('history_size', 3))
         self.candidates = []
         self.pending_scan = None
+        self.manual_requested = False
         self.watcher = CodexLogWatcher(cfg['codex_log_db'], cfg['stream_retry_window'],
                                        cfg['stream_retry_threshold'])
 
@@ -452,12 +459,18 @@ class Guard:
             cands, results = [], {}
         if cands:
             self.candidates = list(cands)
+            self.monitor.retain(cands)
             for node, delay in results.items():
                 self.monitor.record(node, delay)
+            best = self.monitor.best()
+            if best and best[0] == self.pipe.current_node():
+                log(f'当前节点已是最快：{best[0]}（{best[1]}ms）')
+                return True
         self.cooldown_until = 0.0
         return self.trigger('手动', now, reactive=False)
 
     def on_scan(self, results, now):
+        self.monitor.retain(results.keys())
         for node, delay in results.items():
             self.monitor.record(node, delay)
         current = self.pipe.current_node()
@@ -492,13 +505,15 @@ class Guard:
             current = None
         ordered = [n for n, _ in self.monitor.ranking() if n != current]
         ordered += [n for n in self.candidates if n != current and n not in ordered]
+        t0 = time.monotonic()
         try:
             ok, node = do_switch(self.pipe, ordered, self.cfg,
                                  probe_fn=self.probe_fn, sleep_fn=self.sleep_fn)
         except Exception as e:
             log(f'切换异常（{reason}）：{e!r}')
-            self.cooldown_until = now + self.cfg['cooldown']
+            self.cooldown_until = now + (time.monotonic() - t0) + self.cfg['cooldown']
             return False
+        finished = now + (time.monotonic() - t0)
         if ok:
             old_score = self.monitor.score(current) if current else None
             new_score = self.monitor.score(node)
@@ -513,11 +528,11 @@ class Guard:
                 except Exception as e:
                     log(f'断开旧节点连接失败：{e!r}')
             self.fail_count = 0
-            self.cooldown_until = now + self.cfg['cooldown']
+            self.cooldown_until = finished + self.cfg['cooldown']
             self._notify_change()
             return True
         log(f'所有候选节点均失败（原因：{reason}）')
-        self.cooldown_until = now + self.cfg['full_fail_cooldown']
+        self.cooldown_until = finished + self.cfg['full_fail_cooldown']
         self._notify_change()
         return False
 
@@ -544,9 +559,15 @@ def monitor_loop(guard, stop_event):
     last_scan = 0.0
     scan_in_flight = False
     while not stop_event.wait(1.0):
+        now = time.time()
+        if guard.manual_requested:
+            guard.manual_requested = False
+            try:
+                guard.manual_switch(now)
+            except Exception as e:
+                log(f'手动切换异常：{e!r}')
         if not guard.enabled:
             continue
-        now = time.time()
         if guard.pending_scan is not None:
             cands, results = guard.pending_scan
             guard.pending_scan = None
@@ -615,11 +636,7 @@ def run_tray(guard):
         icon.update_menu()
 
     def manual_next(icon, item):
-        def job():
-            guard.manual_switch(time.time())
-            refresh_node_text()
-
-        threading.Thread(target=job, daemon=True).start()
+        guard.manual_requested = True
 
     def open_log(icon, item):
         try:

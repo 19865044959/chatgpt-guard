@@ -240,6 +240,31 @@ class TestScanAndManual(unittest.TestCase):
         pipe = ScanFakePipe('a', [], {})
         self.assertEqual(guard.scan_candidates(pipe, dict(guard.DEFAULTS)), ([], {}))
 
+    def test_manual_switch_noop_when_current_is_fastest(self):
+        pipe = ScanFakePipe('a', ['a', 'b'], {'a': 60, 'b': 150})
+        g = guard.Guard(dict(guard.DEFAULTS), pipe=pipe,
+                        probe_fn=lambda *a: (True, 0.1, ''),
+                        sleep_fn=lambda s: None)
+        self.assertTrue(g.manual_switch(time.time()))
+        self.assertEqual(pipe.current, 'a')
+        self.assertEqual(pipe.set_calls, [])
+
+    def test_monitor_loop_handles_manual_request(self):
+        pipe = ScanFakePipe('a', ['a', 'b'], {'a': 100, 'b': 95})
+        cfg = dict(guard.DEFAULTS, probe_interval=999, codex_log_poll=999,
+                   scan_interval=999)
+        g = guard.Guard(cfg, pipe=pipe, probe_fn=lambda *a: (True, 0.1, ''),
+                        sleep_fn=lambda s: None)
+        g.manual_requested = True
+        stop = threading.Event()
+        th = threading.Thread(target=guard.monitor_loop, args=(g, stop), daemon=True)
+        th.start()
+        time.sleep(1.3)
+        stop.set()
+        th.join(timeout=2)
+        self.assertEqual(pipe.current, 'b')
+        self.assertFalse(g.manual_requested)
+
 
 class FakePipe:
     def __init__(self, current='a', set_ok=True):
@@ -326,10 +351,11 @@ class TestRotationAndGuard(unittest.TestCase):
         g.probe_fn = probe_fn
         self.assertFalse(g.trigger('probe', 1000.0))   # 全失败
         self.assertEqual(len(pipe.set_calls), 1)
+        self.assertAlmostEqual(g.cooldown_until, 1120.0, delta=1.0)
         self.assertFalse(g.trigger('probe', 1060.0))   # 120s 冷却内：直接跳过
         self.assertEqual(len(pipe.set_calls), 1)
         state['fail'] = False
-        self.assertTrue(g.trigger('probe', 1120.0))    # 冷却结束，下一次成功
+        self.assertTrue(g.trigger('probe', 1121.0))    # 冷却结束，下一次成功
 
     def test_guard_calls_on_change_after_switch(self):
         pipe = FakePipe(current='a')
@@ -386,9 +412,23 @@ class TestRotationAndGuard(unittest.TestCase):
         g2, pipe2 = self._guard('a', ('a', 'b'))
         g2.probe_fn = lambda *a: (False, 0.1, '')
         self.assertFalse(g2.trigger('x', 1000.0))
-        self.assertEqual(g2.cooldown_until, 1120.0)
+        self.assertAlmostEqual(g2.cooldown_until, 1120.0, delta=1.0)
         self.assertFalse(g2.trigger('x', 1050.0))
         self.assertEqual(pipe2.set_calls, ['b'])
+
+    def test_trigger_cooldown_accounts_for_elapsed_switch_time(self):
+        from unittest import mock
+        g, pipe = self._guard('a', ('a', 'b'))
+        with mock.patch('guard.time.monotonic', side_effect=[1000.0, 1125.0]):
+            self.assertTrue(g.trigger('probe', 2000.0))
+        self.assertEqual(g.cooldown_until, 2185.0)
+
+    def test_on_scan_ignores_nodes_no_longer_in_candidates(self):
+        g, pipe = self._guard('a', ('a', 'b'))
+        g.monitor.record('ghost', 10)   # 已从订阅移除的幽灵节点，分数最低
+        self.assertFalse(g.on_scan({'a': 100, 'b': 80}, 1000.0))
+        self.assertEqual(pipe.set_calls, [])
+        self.assertNotIn('ghost', g.monitor.samples)
 
     def test_resume_does_not_replay_events_from_pause(self):
         with tempfile.TemporaryDirectory() as td:
