@@ -18,7 +18,7 @@ LOG_PATH = BASE_DIR / 'guard.log'
 PIPE_ROOT = '\\\\.\\pipe'
 
 DEFAULTS = {
-    "proxy": "http://127.0.0.1:7899",
+    "proxy": "http://127.0.0.1:7890",
     "probe_url": "https://chatgpt.com/cdn-cgi/trace",
     "probe_timeout": 5,
     "probe_interval": 10,
