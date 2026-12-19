@@ -375,19 +375,13 @@ class CodexLogWatcher:
         return triggered, reason
 
 
-def next_node(current, nodes):
-    if current in nodes:
-        return nodes[(nodes.index(current) + 1) % len(nodes)]
-    return nodes[0]
-
-
-def do_switch(pipe, nodes, cfg, probe_fn=None, sleep_fn=None):
+def do_switch(pipe, candidates, cfg, probe_fn=None, sleep_fn=None):
     probe_fn = probe_fn or probe
     sleep_fn = sleep_fn or time.sleep
     current = pipe.current_node()
-    start = (nodes.index(current) + 1) % len(nodes) if current in nodes else 0
-    for i in range(len(nodes)):
-        node = nodes[(start + i) % len(nodes)]
+    for node in candidates:
+        if node == current:
+            continue
         try:
             if not pipe.set_node(node):
                 continue
@@ -413,6 +407,9 @@ class Guard:
         self.cooldown_until = 0.0
         self.last_probe = 0.0
         self.last_codex_poll = 0.0
+        self.monitor = NodeMonitor(cfg.get('history_size', 3))
+        self.candidates = []
+        self.pending_scan = None
         self.watcher = CodexLogWatcher(cfg['codex_log_db'], cfg['stream_retry_window'],
                                        cfg['stream_retry_threshold'])
 
@@ -432,25 +429,67 @@ class Guard:
             return False
         self.fail_count += 1
         if self.fail_count >= self.cfg['fail_threshold']:
-            return self.trigger(f'probe failed x{self.fail_count}', now)
+            return self.trigger(f'probe failed x{self.fail_count}', now, reactive=True)
         return False
 
     def on_codex(self, reason, now):
-        return self.trigger('codex: ' + reason, now)
+        return self.trigger('codex: ' + reason, now, reactive=True)
 
-    def trigger(self, reason, now):
+    def on_scan(self, results, now):
+        for node, delay in results.items():
+            self.monitor.record(node, delay)
+        current = self.pipe.current_node()
+        if current not in results:
+            return False
+        if not self.monitor.healthy(current):
+            return self.trigger('scan: 当前节点测速失败', now, reactive=True)
+        cur = self.monitor.score(current)
+        best = self.monitor.best(exclude=(current,))
+        if cur is None or best is None:
+            return False
+        best_node, best_score = best
+        high = self.cfg['high_latency_ms']
+        if cur > high and best_score < min(high, cur):
+            return self.trigger(
+                f'延迟过高 {cur}ms → {best_node} {best_score}ms',
+                now, reactive=True)
+        if (best_score <= cur * self.cfg['switch_improve_ratio']
+                and cur - best_score >= self.cfg['switch_min_gain_ms']):
+            return self.trigger(
+                f'更快节点 {best_node} {best_score}ms < 当前 {cur}ms',
+                now, reactive=False)
+        return False
+
+    def trigger(self, reason, now, reactive=True):
         if now < self.cooldown_until:
             log(f'冷却中，跳过切换（{reason}）')
             return False
         try:
-            ok, node = do_switch(self.pipe, self.cfg['nodes'], self.cfg,
+            current = self.pipe.current_node()
+        except Exception:
+            current = None
+        ordered = [n for n, _ in self.monitor.ranking() if n != current]
+        ordered += [n for n in self.candidates if n != current and n not in ordered]
+        try:
+            ok, node = do_switch(self.pipe, ordered, self.cfg,
                                  probe_fn=self.probe_fn, sleep_fn=self.sleep_fn)
         except Exception as e:
             log(f'切换异常（{reason}）：{e!r}')
             self.cooldown_until = now + self.cfg['cooldown']
             return False
         if ok:
-            log(f'已切换到节点 {node}（原因：{reason}）')
+            old_score = self.monitor.score(current) if current else None
+            new_score = self.monitor.score(node)
+            extra = (f'，延迟 {old_score}→{new_score}ms'
+                     if old_score is not None and new_score is not None else '')
+            log(f'已切换到节点 {node}（原因：{reason}{extra}）')
+            if (reactive and self.cfg.get('close_old_connections', True)
+                    and current):
+                try:
+                    n = self.pipe.close_connections_for_node(current)
+                    log(f'已断开旧节点 {current} 的 {n} 条连接')
+                except Exception as e:
+                    log(f'断开旧节点连接失败：{e!r}')
             self.fail_count = 0
             self.cooldown_until = now + self.cfg['cooldown']
             self._notify_change()

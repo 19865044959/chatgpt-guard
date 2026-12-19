@@ -199,6 +199,7 @@ class FakePipe:
         self.current = current
         self.set_calls = []
         self.set_ok = set_ok
+        self.closed_nodes = []
 
     def current_node(self):
         return self.current
@@ -209,14 +210,19 @@ class FakePipe:
             self.current = node
         return self.set_ok
 
+    def close_connections_for_node(self, node):
+        self.closed_nodes.append(node)
+        return 1
+
 
 class TestRotationAndGuard(unittest.TestCase):
-    def test_next_node_rotation(self):
-        nodes = ['a', 'b', 'c']
-        self.assertEqual(guard.next_node('a', nodes), 'b')
-        self.assertEqual(guard.next_node('c', nodes), 'a')
-        self.assertEqual(guard.next_node('not-in-list', nodes), 'a')
-        self.assertEqual(guard.next_node(None, nodes), 'a')
+    def _guard(self, current='a', candidates=('a', 'b'), **overrides):
+        pipe = FakePipe(current=current)
+        cfg = dict(guard.DEFAULTS, **overrides)
+        g = guard.Guard(cfg, pipe=pipe, probe_fn=lambda *a: (True, 0.1, ''),
+                        sleep_fn=lambda s: None)
+        g.candidates = list(candidates)
+        return g, pipe
 
     def test_do_switch_tries_candidates_until_verify_ok(self):
         pipe = FakePipe(current='a')
@@ -227,7 +233,7 @@ class TestRotationAndGuard(unittest.TestCase):
             return (pipe.current == 'c', 0.1, '')
 
         ok, node = guard.do_switch(
-            pipe, ['a', 'b', 'c'],
+            pipe, ['b', 'c'],
             {'probe_url': 'x', 'proxy': 'y', 'probe_timeout': 1, 'switch_verify_delay': 0},
             probe_fn=fake_probe, sleep_fn=lambda s: None)
         self.assertTrue(ok)
@@ -242,14 +248,11 @@ class TestRotationAndGuard(unittest.TestCase):
             probe_fn=lambda *a: (False, 0.1, ''), sleep_fn=lambda s: None)
         self.assertFalse(ok)
         self.assertIsNone(node)
-        self.assertEqual(pipe.set_calls, ['b', 'a'])
+        self.assertEqual(pipe.set_calls, ['b'])
 
     def test_guard_threshold_and_cooldown(self):
-        pipe = FakePipe(current='a')
-        cfg = dict(guard.DEFAULTS, nodes=['a', 'b'], fail_threshold=2, cooldown=60,
-                   full_fail_cooldown=120, switch_verify_delay=0)
-        g = guard.Guard(cfg, pipe=pipe, probe_fn=lambda *a: (True, 0.1, ''),
-                        sleep_fn=lambda s: None)
+        g, pipe = self._guard(fail_threshold=2, cooldown=60,
+                              full_fail_cooldown=120, switch_verify_delay=0)
         self.assertFalse(g.on_probe(False, 1000.0))      # 1 次失败不触发
         self.assertTrue(g.on_probe(False, 1001.0))       # 连续 2 次 → 切换
         self.assertEqual(pipe.set_calls, ['b'])
@@ -259,40 +262,86 @@ class TestRotationAndGuard(unittest.TestCase):
         self.assertEqual(pipe.set_calls, ['b', 'a'])
 
     def test_guard_probe_ok_resets_fail_count(self):
-        pipe = FakePipe(current='a')
-        cfg = dict(guard.DEFAULTS, nodes=['a', 'b'], fail_threshold=2)
-        g = guard.Guard(cfg, pipe=pipe, probe_fn=lambda *a: (True, 0.1, ''),
-                        sleep_fn=lambda s: None)
+        g, pipe = self._guard(fail_threshold=2)
         g.on_probe(False, 1000.0)
         g.on_probe(True, 1001.0)
         g.on_probe(False, 1002.0)
         self.assertEqual(pipe.set_calls, [])
 
     def test_guard_all_fail_extends_cooldown(self):
-        pipe = FakePipe(current='a')
-        cfg = dict(guard.DEFAULTS, nodes=['a', 'b'], fail_threshold=1, cooldown=60,
-                   full_fail_cooldown=120, switch_verify_delay=0)
+        g, pipe = self._guard(fail_threshold=1, cooldown=60,
+                              full_fail_cooldown=120, switch_verify_delay=0)
         state = {'fail': True}
 
         def probe_fn(*a):
             return (not state['fail'], 0.1, '')
 
-        g = guard.Guard(cfg, pipe=pipe, probe_fn=probe_fn, sleep_fn=lambda s: None)
+        g.probe_fn = probe_fn
         self.assertFalse(g.trigger('probe', 1000.0))   # 全失败
-        self.assertEqual(len(pipe.set_calls), 2)
+        self.assertEqual(len(pipe.set_calls), 1)
         self.assertFalse(g.trigger('probe', 1060.0))   # 120s 冷却内：直接跳过
-        self.assertEqual(len(pipe.set_calls), 2)
+        self.assertEqual(len(pipe.set_calls), 1)
         state['fail'] = False
         self.assertTrue(g.trigger('probe', 1120.0))    # 冷却结束，下一次成功
 
     def test_guard_calls_on_change_after_switch(self):
         pipe = FakePipe(current='a')
-        cfg = dict(guard.DEFAULTS, nodes=['a', 'b'], fail_threshold=1)
+        cfg = dict(guard.DEFAULTS, fail_threshold=1)
         changes = []
         g = guard.Guard(cfg, pipe=pipe, probe_fn=lambda *a: (True, 0.1, ''),
                         sleep_fn=lambda s: None, on_change=lambda: changes.append(1))
+        g.candidates = ['a', 'b']
         self.assertTrue(g.trigger('probe', 1000.0))
         self.assertEqual(len(changes), 1)   # 自动切换后通知托盘刷新
+
+    def test_on_scan_switches_when_current_unhealthy_and_closes_old(self):
+        g, pipe = self._guard('a', ('a', 'b', 'c'))
+        g.monitor.record('a', 100)
+        self.assertTrue(g.on_scan({'a': None, 'b': 80, 'c': 120}, 1000.0))
+        self.assertEqual(pipe.current, 'b')
+        self.assertIn('a', pipe.closed_nodes)
+
+    def test_on_scan_high_latency_switches_to_best_under_threshold(self):
+        g, pipe = self._guard('a', ('a', 'b', 'c'))
+        for node, delay in (('a', 500), ('b', 420), ('c', 150)):
+            g.monitor.record(node, delay)
+        self.assertTrue(g.on_scan({'a': 500, 'b': 420, 'c': 150}, 1000.0))
+        self.assertEqual(pipe.current, 'c')
+        self.assertIn('a', pipe.closed_nodes)
+
+    def test_on_scan_proactive_faster_needs_ratio_and_gain(self):
+        g, pipe = self._guard('a', ('a', 'b'))
+        g.monitor.record('a', 100)
+        g.monitor.record('b', 80)
+        self.assertFalse(g.on_scan({'a': 100, 'b': 80}, 1000.0))
+        self.assertEqual(pipe.current, 'a')
+        self.assertEqual(pipe.set_calls, [])
+
+        g2, pipe2 = self._guard('a', ('a', 'b'))
+        g2.monitor.record('a', 300)
+        g2.monitor.record('b', 100)
+        self.assertTrue(g2.on_scan({'a': 300, 'b': 100}, 1000.0))
+        self.assertEqual(pipe2.current, 'b')
+        self.assertEqual(pipe2.closed_nodes, [])   # 主动切换不断旧连接
+
+    def test_on_scan_skips_proactive_when_current_not_candidate(self):
+        g, pipe = self._guard('自动选择(Smart Group)', ('a', 'b'))
+        self.assertFalse(g.on_scan({'a': 100, 'b': 50}, 1000.0))
+        self.assertEqual(pipe.set_calls, [])
+
+    def test_trigger_respects_cooldown_and_full_fail(self):
+        g, pipe = self._guard('a', ('a', 'b'))
+        g.cooldown_until = 2000.0
+        self.assertFalse(g.trigger('x', 1000.0))
+        self.assertEqual(pipe.current, 'a')
+        self.assertEqual(pipe.set_calls, [])
+
+        g2, pipe2 = self._guard('a', ('a', 'b'))
+        g2.probe_fn = lambda *a: (False, 0.1, '')
+        self.assertFalse(g2.trigger('x', 1000.0))
+        self.assertEqual(g2.cooldown_until, 1120.0)
+        self.assertFalse(g2.trigger('x', 1050.0))
+        self.assertEqual(pipe2.set_calls, ['b'])
 
     def test_resume_does_not_replay_events_from_pause(self):
         with tempfile.TemporaryDirectory() as td:
@@ -300,7 +349,7 @@ class TestRotationAndGuard(unittest.TestCase):
             con = _make_log_db(db)
             con.commit()
             con.close()
-            cfg = dict(guard.DEFAULTS, nodes=['a', 'b'], codex_log_db=db)
+            cfg = dict(guard.DEFAULTS, codex_log_db=db)
             g = guard.Guard(cfg, pipe=FakePipe(current='a'),
                             probe_fn=lambda *a: (True, 0.1, ''), sleep_fn=lambda s: None)
             g.watcher.poll(1000.0)   # 初始化 last_id
